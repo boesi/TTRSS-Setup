@@ -1,7 +1,8 @@
 # TTRSS-Setup
 
-Docker-based [Tiny Tiny RSS](https://tt-rss.org/) setup using the now-discontinued
-cthulhoo images, with backup and restore scripts.
+Docker-based [Tiny Tiny RSS](https://tt-rss.org/) setup using the official
+[supahgreg/tt-rss](https://hub.docker.com/r/supahgreg/tt-rss) images, with
+backup and restore scripts.
 
 ## Services
 

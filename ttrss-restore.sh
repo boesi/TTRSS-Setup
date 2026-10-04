@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-VERSION="0.7"
+VERSION="0.9"
 
 usage() {
   cat <<EOF
@@ -27,7 +27,7 @@ Usage:
 
 Arguments:
   <backup-dir>  Path to a timestamped folder created by ttrss-backup.sh.
-                Old image tarballs are expected alongside it, under
+                Image tarballs are expected alongside it, under
                 <parent-of-backup-dir>/images/.
                 (e.g. ./ttrss-backups/20260825-143000)
   [component]   all | images | config | db | app | backups
@@ -48,6 +48,12 @@ Log levels for the "db" component (maps to psql's ECHO setting):
 
 The restore always stops immediately on the first database error
 (psql's ON_ERROR_STOP), regardless of log level.
+
+The "images" component loads tarballs that match the current
+docker-compose.yml: a tarball embedding an exactly pinned tag, or — for a
+"latest"/untagged reference — the newest matching tarball. Anything else
+under images/ is ignored. If no matching tarball exists, the image is left
+to be pulled by "docker compose up" (only works online).
 
 Run this from the directory that contains docker-compose.yml and .env.
 The "db" and "app" components are destructive and ask for confirmation,
@@ -128,7 +134,7 @@ fi
 # a relative path here gets misread as a named volume instead.
 BACKUP_DIR="$(realpath "${BACKUP_DIR}")"
 
-# Old image tarballs are kept once alongside the timestamped backup folders
+# Image tarballs are kept once alongside the timestamped backup folders
 # (<root>/images/), so they're derived from the given backup dir's parent
 # rather than hardcoded to ./ttrss-backups/images.
 IMAGE_BACKUP_DIR="$(dirname "${BACKUP_DIR}")/images"
@@ -180,6 +186,102 @@ get_volume_name() {
   fi
 }
 
+# --- Image helpers ------------------------------------------------------
+#
+# The images are not hardcoded: they're read from the live compose
+# configuration (same rule as ttrss-backup.sh), and tarballs are picked to
+# match the referenced tag. Leftover tarballs of other repos or versions
+# (e.g. from an older setup) are ignored.
+
+# Image ref used by a compose service (e.g. "supahgreg/tt-rss:latest").
+compose_image() {
+  local service="$1"
+  docker compose "${COMPOSE_ARGS[@]}" config \
+    | awk -v svc="${service}" '
+        /^  [a-zA-Z0-9_-]+:$/ { cur=$1; sub(/:$/, "", cur) }
+        cur==svc && /^    image:/ { print $2; exit }
+      '
+}
+
+# Split an image ref into "<sanitized-repo>|<tag>". Tag is empty when the
+# ref has none (implicit "latest"). The repo is sanitized like in
+# ttrss-backup.sh (registry prefix stripped, "/" -> "_") so it matches the
+# tarball prefixes used there.
+split_ref() {
+  local ref="$1"
+  local repo="${ref}" first tag
+
+  first="${repo%%/*}"
+  if [ "${first}" != "${repo}" ] && { [ "${first}" = "localhost" ] || [[ "${first}" == *.* || "${first}" == *:* ]]; }; then
+    repo="${repo#*/}"
+  fi
+
+  tag="${repo##*:}"
+  if [ "${tag}" = "${repo}" ]; then
+    tag=""
+  else
+    repo="${repo%:*}"
+  fi
+
+  echo "${repo//\//_}|${tag}"
+}
+
+# Embedded image tags (RepoTags) recorded inside a saved image tarball.
+tar_repo_tags() {
+  local tar_file="$1"
+  tar -xOf "${tar_file}" manifest.json 2>/dev/null \
+    | grep -o '"RepoTags":\[[^]]*\]' \
+    | grep -o '"[^"]*"' \
+    | tr -d '"'
+}
+
+# Pick the tarball to load for a given compose image ref (prints its path
+# on stdout, or nothing if none matches). Diagnostics go to stderr.
+pick_image_tar() {
+  local ref="$1"
+  local parsed repo tag cand newest=""
+  local list=()
+
+  parsed="$(split_ref "${ref}")"
+  repo="${parsed%%|*}"
+  tag="${parsed##*|}"
+
+  echo "==> Image ${ref}:" >&2
+
+  if [ -n "${tag}" ] && [ "${tag}" != "latest" ]; then
+    # Pinned version: only a tarball embedding exactly that tag counts.
+    # <repo>_<tag>.tar is the fast path; the embedded tag is the check.
+    cand="${IMAGE_BACKUP_DIR}/${repo}_${tag}.tar"
+    if [ -f "${cand}" ] && tar_repo_tags "${cand}" | grep -q ":${tag}"; then
+      echo "${cand}"
+      return 0
+    fi
+    for cand in "${IMAGE_BACKUP_DIR}/${repo}"_*.tar; do
+      [ -e "${cand}" ] || continue
+      if tar_repo_tags "${cand}" | grep -q ":${tag}"; then
+        echo "  -> found a saved tarball embedding ${tag}" >&2
+        echo "${cand}"
+        return 0
+      fi
+    done
+    echo "  -> no saved tarball embeds ${ref}; will try to pull it with 'docker compose up' (online only)" >&2
+    return 0
+  fi
+
+  # "latest" / untagged: the newest matching tarball wins.
+  for cand in "${IMAGE_BACKUP_DIR}/${repo}"_*.tar; do
+    [ -e "${cand}" ] || continue
+    list+=("${cand}")
+  done
+  if [ "${#list[@]}" -eq 0 ]; then
+    echo "  -> no saved tarball for ${repo}; will try to pull it with 'docker compose up' (online only)" >&2
+    return 0
+  fi
+  newest="$(printf '%s\n' "${list[@]}" | sort -V | tail -n1)"
+  echo "  -> using newest saved tarball: $(basename "${newest}")" >&2
+  echo "${newest}"
+}
+
 confirm() {
   local prompt="$1"
   local reply
@@ -196,20 +298,30 @@ confirm() {
 
 echo "==> Restoring from ${BACKUP_DIR} (component: ${COMPONENT})"
 
-# --- images: docker load the old image tarballs ----------------------------
+# --- images: docker load the matching image tarballs --------------------
 
 restore_images() {
-  echo "==> Loading images from ${IMAGE_BACKUP_DIR}"
-  if [ -f "${IMAGE_BACKUP_DIR}/ttrss-fpm-pgsql-static.tar" ]; then
-    docker load -i "${IMAGE_BACKUP_DIR}/ttrss-fpm-pgsql-static.tar"
-  else
-    echo "  (no ttrss-fpm-pgsql-static.tar found, skipping)"
+  resolve_project_name
+
+  if [ ! -d "${IMAGE_BACKUP_DIR}" ]; then
+    echo "==> No images directory (${IMAGE_BACKUP_DIR}), nothing to load."
+    return 0
   fi
-  if [ -f "${IMAGE_BACKUP_DIR}/ttrss-web-nginx.tar" ]; then
-    docker load -i "${IMAGE_BACKUP_DIR}/ttrss-web-nginx.tar"
-  else
-    echo "  (no ttrss-web-nginx.tar found, skipping)"
-  fi
+
+  echo "==> Loading images matching the current compose configuration from ${IMAGE_BACKUP_DIR}"
+  local svc ref tar
+  for svc in app web-nginx db; do
+    ref="$(compose_image "${svc}")"
+    if [ -z "${ref}" ]; then
+      echo "  (no image defined for service '${svc}', skipping)"
+      continue
+    fi
+    tar="$(pick_image_tar "${ref}")"
+    if [ -n "${tar}" ]; then
+      echo "==> docker load -i ${tar}"
+      docker load -i "${tar}"
+    fi
+  done
 }
 
 # --- config: .env, docker-compose.override.yml ------------------------------
